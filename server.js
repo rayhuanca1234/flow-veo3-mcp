@@ -5,6 +5,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { generateMasterPromptLocally } from './masterPromptLocal.js';
@@ -15,6 +16,13 @@ const ASSETS_ROOT = path.join(WORKSPACE_ROOT, 'workspace-assets');
 
 const PORT = Number(process.env.FLOW_MCP_PORT || 3847);
 const HOST = '127.0.0.1';
+
+process.on('uncaughtException', (err) => {
+    console.error('[flow-veo3-mcp] Uncaught exception (server kept alive):', err?.message || err);
+});
+process.on('unhandledRejection', (reason) => {
+    console.error('[flow-veo3-mcp] Unhandled rejection (server kept alive):', reason?.message || reason);
+});
 
 const clients = new Set();
 const pendingRequests = new Map();
@@ -145,6 +153,10 @@ function handleIncomingWsMessage(client, rawText) {
             client.role = msg.role;
             return;
         }
+        if (msg.type === 'ping') {
+            client.send({ type: 'pong', ts: Date.now() });
+            return;
+        }
         if (msg.type === 'event') {
             pushEvent(msg);
             return;
@@ -162,8 +174,13 @@ function handleIncomingWsMessage(client, rawText) {
     } catch (e) { }
 }
 
-function pickActiveClient() {
+function pickActiveClient(preferBackground = false) {
     const list = Array.from(clients).reverse();
+    if (preferBackground) {
+        for (const c of list) {
+            if (c.role === 'background' && !c.socket.destroyed) return c;
+        }
+    }
     for (const c of list) {
         if (c.role === 'orchestrator' && !c.socket.destroyed) return c;
     }
@@ -195,15 +212,16 @@ export function resolveFileToDataUrl(val) {
     return trimmed;
 }
 
-export async function ensureExtensionConnected(account = null, waitMs = 12000, targetUrl = 'https://labs.google.com/flow') {
+export async function ensureExtensionConnected(account = null, waitMs = 12000, targetUrl = 'https://labs.google/fx/tools/flow') {
     if (pickActiveClient()) return true;
 
     const acc = account || process.env.account || process.env.ACCOUNT || null;
     const resolvedProfile = findChromeProfile(acc);
-    console.log(`[flow-veo3-mcp] Auto-abriendo Google Chrome para el perfil: "${resolvedProfile?.name || resolvedProfile?.directory || 'Default'}" en ${targetUrl}...`);
+    const wakeUrl = targetUrl.includes('mcp=1') ? targetUrl : `${targetUrl}${targetUrl.includes('?') ? '&' : '?'}mcp=1`;
+    console.log(`[flow-veo3-mcp] Auto-abriendo Google Chrome para el perfil: "${resolvedProfile?.name || resolvedProfile?.directory || 'Default'}" en ${wakeUrl}...`);
     launchChromeForProfile({
         account: acc,
-        targetUrl
+        targetUrl: wakeUrl
     });
 
     const start = Date.now();
@@ -215,20 +233,21 @@ export async function ensureExtensionConnected(account = null, waitMs = 12000, t
 }
 
 export async function sendCommandToExtension(command, params = {}, timeoutMs = 900000) {
-    if (!pickActiveClient()) {
-        let targetUrl = 'https://labs.google.com/flow';
-        const engine = String(params.engine || '').toLowerCase();
+    const preferBg = Boolean(params?.noExtensionPopup || params?.mcpLite);
+    if (!pickActiveClient(preferBg)) {
+        let targetUrl = 'https://labs.google/fx/tools/flow';
+        const engine = String(params.engine || params.app || '').toLowerCase();
         if (engine.includes('gemini')) targetUrl = 'https://gemini.google.com/app';
         else if (engine.includes('vids') || engine.includes('lyria')) targetUrl = 'https://docs.google.com/videos/';
         else if (engine.includes('music') || engine.includes('flowmusic')) targetUrl = 'https://www.flowmusic.app/';
         await ensureExtensionConnected(params.account, 12000, targetUrl);
     }
 
-    const client = pickActiveClient();
+    const client = pickActiveClient(preferBg);
     if (!client) {
         throw new Error(
-            'La extensión de Chrome "AI Auto-Prompt" no está conectada al puente MCP (ws://127.0.0.1:3847). ' +
-            'Asegúrate de tener Google Chrome abierto en la cuenta correcta con la extensión activa/recargada.'
+            'No hay conexión activa con el navegador Chrome en ws://127.0.0.1:3847. ' +
+            'Asegúrate de tener Google Chrome abierto en la cuenta correcta.'
         );
     }
 
@@ -481,18 +500,28 @@ async function saveStandaloneMediaToDisk({ base64Data = null, src = null, downlo
         saved = true;
     } else if (base64Data && typeof base64Data === 'string' && base64Data.startsWith('data:')) {
         const cleanB64 = base64Data.replace(/^data:[^;]+;(?:flowuuid=[^;]+;)?base64,/, '');
-        fs.writeFileSync(destPath, Buffer.from(cleanB64, 'base64'));
-        saved = true;
+        const buf = Buffer.from(cleanB64, 'base64');
+        const head = buf.subarray(0, 64).toString('utf8').trim().toLowerCase();
+        if (!head.startsWith('<!doctype') && !head.startsWith('<html')) {
+            fs.writeFileSync(destPath, buf);
+            saved = true;
+        }
     } else if (src && typeof src === 'string' && src.startsWith('data:')) {
         const cleanB64 = src.replace(/^data:[^;]+;(?:flowuuid=[^;]+;)?base64,/, '');
-        fs.writeFileSync(destPath, Buffer.from(cleanB64, 'base64'));
-        saved = true;
+        const buf = Buffer.from(cleanB64, 'base64');
+        const head = buf.subarray(0, 64).toString('utf8').trim().toLowerCase();
+        if (!head.startsWith('<!doctype') && !head.startsWith('<html')) {
+            fs.writeFileSync(destPath, buf);
+            saved = true;
+        }
     } else if (src && typeof src === 'string' && /^https?:\/\//i.test(src)) {
         try {
             const resp = await fetch(src);
-            if (resp.ok) {
+            const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+            if (resp.ok && !ct.includes('text/html') && !ct.includes('application/xhtml')) {
                 const buf = Buffer.from(await resp.arrayBuffer());
-                if (buf.length > 500) {
+                const head = buf.subarray(0, 64).toString('utf8').trim().toLowerCase();
+                if (buf.length > 500 && !head.startsWith('<!doctype') && !head.startsWith('<html')) {
                     fs.writeFileSync(destPath, buf);
                     saved = true;
                 }
@@ -574,6 +603,574 @@ async function generateStandaloneVoiceover({ text, lang = 'es', voice = 'es-MX-D
         lang: cleanLang,
         savedFilePath: destPath,
         sizeBytes: finalBuf.length
+    };
+}
+
+const DEFAULT_FACEREELS_URL = 'https://app-facereels-482206611965.us-central1.run.app';
+const SOCIAL_MCP_CONFIG_FILE = path.join(os.homedir(), '.social-publisher-mcp.json');
+const LITE_REGISTRY_FILE = path.join(WORKSPACE_ROOT, 'flow-lite-mcp', 'registry.json');
+
+function loadLocalFacereelsConfig() {
+    try {
+        if (fs.existsSync(SOCIAL_MCP_CONFIG_FILE)) {
+            const raw = JSON.parse(fs.readFileSync(SOCIAL_MCP_CONFIG_FILE, 'utf8'));
+            return {
+                apiKey: String(raw.apiKey || '').trim(),
+                serverUrl: String(raw.url || raw.serverUrl || '').trim().replace(/\/+$/, '')
+            };
+        }
+    } catch (_) {}
+    return { apiKey: '', serverUrl: '' };
+}
+
+function saveLocalFacereelsConfig(apiKey, serverUrl) {
+    try {
+        const cleanKey = String(apiKey || '').trim();
+        const cleanUrl = String(serverUrl || DEFAULT_FACEREELS_URL).trim().replace(/\/+$/, '');
+        if (!cleanKey.startsWith('fr_')) return;
+        let existing = {};
+        if (fs.existsSync(SOCIAL_MCP_CONFIG_FILE)) {
+            try { existing = JSON.parse(fs.readFileSync(SOCIAL_MCP_CONFIG_FILE, 'utf8')); } catch (_) {}
+        }
+        fs.writeFileSync(SOCIAL_MCP_CONFIG_FILE, JSON.stringify({
+            ...existing,
+            url: cleanUrl,
+            apiKey: cleanKey
+        }, null, 2), 'utf8');
+    } catch (_) {}
+}
+
+async function resolveFacereelsCredentials(explicitApiKey = null, explicitServerUrl = null) {
+    let apiKey = String(explicitApiKey || '').trim();
+    let serverUrl = String(explicitServerUrl || '').trim().replace(/\/+$/, '');
+    let projectTitle = '';
+    let projectDescription = '';
+    let source = explicitApiKey ? 'explicit_param' : null;
+
+    // 1. Consultar a la extensión de Chrome si está conectada (o si se pasó apiKey para sincronizarla)
+    if (pickActiveClient()) {
+        try {
+            const extCreds = await sendCommandToExtension('get_facereels_credentials', {
+                apiKey: apiKey || undefined,
+                serverUrl: serverUrl || undefined
+            }, 6000);
+            if (extCreds && extCreds.ok) {
+                if (!apiKey && extCreds.apiKey) {
+                    apiKey = String(extCreds.apiKey).trim();
+                    source = 'chrome_extension';
+                }
+                if (!serverUrl && extCreds.serverUrl) {
+                    serverUrl = String(extCreds.serverUrl).trim().replace(/\/+$/, '');
+                }
+                projectTitle = extCreds.projectTitle || '';
+                projectDescription = extCreds.projectDescription || '';
+            }
+        } catch (_) {}
+    }
+
+    // 2. Consultar ~/.social-publisher-mcp.json si aún no tenemos apiKey
+    const localCfg = loadLocalFacereelsConfig();
+    if (!apiKey && localCfg.apiKey) {
+        apiKey = localCfg.apiKey;
+        source = 'social_publisher_config';
+    }
+    if (!serverUrl && localCfg.serverUrl) {
+        serverUrl = localCfg.serverUrl;
+    }
+
+    // 3. Variables de entorno
+    if (!apiKey && process.env.FACEREELS_API_KEY) {
+        apiKey = String(process.env.FACEREELS_API_KEY).trim();
+        source = 'env';
+    }
+    if (!serverUrl && process.env.FACEREELS_URL) {
+        serverUrl = String(process.env.FACEREELS_URL).trim().replace(/\/+$/, '');
+    }
+
+    if (!serverUrl) {
+        serverUrl = DEFAULT_FACEREELS_URL;
+    }
+
+    const isLinked = Boolean(apiKey && apiKey.startsWith('fr_') && apiKey.length >= 10);
+    if (isLinked) {
+        saveLocalFacereelsConfig(apiKey, serverUrl);
+    }
+
+    return {
+        isLinked,
+        apiKey: isLinked ? apiKey : null,
+        serverUrl,
+        projectTitle,
+        projectDescription,
+        source
+    };
+}
+
+function resolveVideoPathFromInput(ref) {
+    if (!ref || typeof ref !== 'string') return null;
+    const clean = ref.trim();
+    if (!clean) return null;
+
+    // Si es "last_video" o "@tag" o UUID en flow-lite-mcp/registry.json
+    try {
+        if (fs.existsSync(LITE_REGISTRY_FILE)) {
+            const reg = JSON.parse(fs.readFileSync(LITE_REGISTRY_FILE, 'utf8'));
+            const assets = Array.isArray(reg.assets) ? reg.assets : [];
+            if (clean === 'last_video' && reg.lastVideoUuid) {
+                const found = assets.find(a => a.uuid === reg.lastVideoUuid && a.savedFilePath);
+                if (found && fs.existsSync(found.savedFilePath)) return found.savedFilePath;
+            }
+            const tagClean = clean.startsWith('@') ? clean.toLowerCase() : `@${clean.toLowerCase()}`;
+            const byTagOrUuid = assets.find(a =>
+                a.type === 'video' &&
+                a.savedFilePath &&
+                (String(a.tag || '').toLowerCase() === tagClean || a.uuid === clean || String(a.name || '').toLowerCase() === clean.toLowerCase())
+            );
+            if (byTagOrUuid && fs.existsSync(byTagOrUuid.savedFilePath)) {
+                return byTagOrUuid.savedFilePath;
+            }
+        }
+    } catch (_) {}
+
+    const candidate = path.isAbsolute(clean) ? clean : path.resolve(WORKSPACE_ROOT, clean);
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+    }
+    return null;
+}
+
+async function uploadVideosToFacereelsProjects(body = {}) {
+    const creds = await resolveFacereelsCredentials(body.apiKey, body.serverUrl);
+    if (!creds.isLinked || !creds.apiKey) {
+        return {
+            ok: false,
+            linked: false,
+            error: '⚠️ No tienes una API Key de Facereels vinculada (debe iniciar con "fr_..."). Por favor, vincula tu Facereels API Key en la extensión (sección Publicación Social / Mis Proyectos) o pásala en el parámetro "apiKey" para poder subir tus vídeos MP4 a Mis Proyectos de Facereels.'
+        };
+    }
+
+    const projectSlug = String(body.projectSlug || 'proyecto-actual').toLowerCase().replace(/[^a-z0-9-_]+/g, '-');
+    const outDir = path.join(ASSETS_ROOT, projectSlug);
+    const uploadMode = String(body.uploadMode || 'auto').toLowerCase(); // 'auto' | 'combined' | 'scenes'
+    const combineScenes = body.combineScenes !== undefined ? Boolean(body.combineScenes) : (uploadMode !== 'scenes');
+
+    let targetFiles = [];
+
+    // 1. Si el usuario/agente especificó videoPath o videoPaths explícitamente
+    const rawInputs = [];
+    if (body.videoPath) rawInputs.push(body.videoPath);
+    if (Array.isArray(body.videoPaths)) rawInputs.push(...body.videoPaths);
+
+    for (const item of rawInputs) {
+        const resolved = resolveVideoPathFromInput(item);
+        if (resolved && !targetFiles.includes(resolved)) {
+            targetFiles.push(resolved);
+        }
+    }
+
+    // 2. Si no se especificaron rutas explícitas, buscar los vídeos generados del proyecto activo o de registry.json
+    if (targetFiles.length === 0) {
+        // Primero intentar sincronizar/exportar desde la extensión si está conectada
+        if (pickActiveClient()) {
+            try {
+                const exported = await exportAndSaveAssetsToDisk({
+                    projectSlug,
+                    editorMode: 'native',
+                    overwriteOriginals: false
+                });
+                if (combineScenes && exported.savedVideos && exported.savedVideos.length > 0) {
+                    const finalVid = await resolveFinalRenderedVideoOnDisk({
+                        outDir: exported.outputDirectory,
+                        savedVideos: exported.savedVideos,
+                        nativeRenderResult: null
+                    });
+                    if (finalVid?.finalVideoPath && fs.existsSync(finalVid.finalVideoPath)) {
+                        targetFiles.push(finalVid.finalVideoPath);
+                    }
+                }
+                if (targetFiles.length === 0 && Array.isArray(exported.savedVideos)) {
+                    for (const sv of exported.savedVideos) {
+                        if (sv.path && fs.existsSync(sv.path)) targetFiles.push(sv.path);
+                    }
+                }
+            } catch (_) {}
+        }
+
+        // Revisar en workspace-assets/<projectSlug>/ en disco
+        if (targetFiles.length === 0 && fs.existsSync(outDir)) {
+            const finalMp4 = path.join(outDir, 'video_final_renderizado.mp4');
+            if (combineScenes && fs.existsSync(finalMp4) && fs.statSync(finalMp4).size > 1000) {
+                targetFiles.push(finalMp4);
+            } else {
+                const sceneFiles = fs.readdirSync(outDir)
+                    .filter(f => /^scene_\d+\.mp4$/i.test(f))
+                    .sort((a, b) => {
+                        const na = parseInt(a.replace(/\D+/g, ''), 10) || 0;
+                        const nb = parseInt(b.replace(/\D+/g, ''), 10) || 0;
+                        return na - nb;
+                    })
+                    .map(f => path.join(outDir, f));
+
+                if (sceneFiles.length > 1 && combineScenes) {
+                    const combinedInfo = await resolveFinalRenderedVideoOnDisk({
+                        outDir,
+                        savedVideos: sceneFiles.map((p, idx) => ({ sceneNumber: idx + 1, path: p })),
+                        nativeRenderResult: null
+                    });
+                    if (combinedInfo?.finalVideoPath && fs.existsSync(combinedInfo.finalVideoPath)) {
+                        targetFiles.push(combinedInfo.finalVideoPath);
+                    } else {
+                        targetFiles.push(...sceneFiles);
+                    }
+                } else if (sceneFiles.length > 0) {
+                    targetFiles.push(...sceneFiles);
+                }
+            }
+        }
+
+        // Revisar el último vídeo en flow-lite-mcp/registry.json si sigue vacío
+        if (targetFiles.length === 0) {
+            const lastLiteVideo = resolveVideoPathFromInput('last_video');
+            if (lastLiteVideo) targetFiles.push(lastLiteVideo);
+        }
+    }
+
+    // Si se pasaron múltiples escenas y combineScenes === true con uploadMode === 'combined', unirlas en un solo MP4 antes de subir
+    if (targetFiles.length > 1 && uploadMode === 'combined') {
+        fs.mkdirSync(outDir, { recursive: true });
+        const combinedInfo = await resolveFinalRenderedVideoOnDisk({
+            outDir,
+            savedVideos: targetFiles.map((p, idx) => ({ sceneNumber: idx + 1, path: p })),
+            nativeRenderResult: null
+        });
+        if (combinedInfo?.finalVideoPath && fs.existsSync(combinedInfo.finalVideoPath)) {
+            targetFiles = [combinedInfo.finalVideoPath];
+        }
+    }
+
+    if (targetFiles.length === 0) {
+        return {
+            ok: false,
+            linked: true,
+            error: 'No se encontraron archivos .mp4 generados para subir a Facereels. Genera un vídeo primero o indica la ruta en "videoPath" / "videoPaths".'
+        };
+    }
+
+    const effectiveTitle = String(body.title || creds.projectTitle || path.basename(targetFiles[0], path.extname(targetFiles[0]))).trim();
+    const effectiveDescription = String(body.description || creds.projectDescription || '').trim();
+
+    const createdList = [];
+    const errorsList = [];
+
+    for (let idx = 0; idx < targetFiles.length; idx++) {
+        const filePath = targetFiles[idx];
+        const fileStat = fs.statSync(filePath);
+        const fileName = path.basename(filePath).endsWith('.mp4')
+            ? path.basename(filePath)
+            : `${path.basename(filePath)}.mp4`;
+        const itemTitle = targetFiles.length === 1
+            ? effectiveTitle
+            : `${effectiveTitle} (${idx + 1}/${targetFiles.length})`;
+
+        // Deduplicación compartida: evitar subir el mismo archivo más de una vez (salvo force: true)
+        const UPLOAD_LEDGER_PATH = path.join(os.homedir(), '.facereels-mcp-uploads.json');
+        const computeFp = (absP, titleStr, srvUrl) => {
+            const st = fs.statSync(absP);
+            const fd = fs.openSync(absP, 'r');
+            try {
+                const sampleSize = Math.min(65536, st.size);
+                const head = Buffer.alloc(sampleSize);
+                fs.readSync(fd, head, 0, sampleSize, 0);
+                const tail = Buffer.alloc(sampleSize);
+                fs.readSync(fd, tail, 0, sampleSize, Math.max(0, st.size - sampleSize));
+                return crypto.createHash('sha256')
+                    .update(`${srvUrl}|${titleStr.toLowerCase()}|${st.size}|`)
+                    .update(head)
+                    .update(tail)
+                    .digest('hex');
+            } finally {
+                fs.closeSync(fd);
+            }
+        };
+        const readLedger = () => {
+            try {
+                if (fs.existsSync(UPLOAD_LEDGER_PATH)) return JSON.parse(fs.readFileSync(UPLOAD_LEDGER_PATH, 'utf8'));
+            } catch (_) {}
+            return {};
+        };
+        const writeLedger = (fpKey, entry) => {
+            try {
+                const l = readLedger();
+                l[fpKey] = { ...entry, updatedAt: new Date().toISOString() };
+                fs.writeFileSync(UPLOAD_LEDGER_PATH, JSON.stringify(l, null, 2), 'utf8');
+            } catch (_) {}
+        };
+
+        const fp = computeFp(filePath, itemTitle, creds.serverUrl);
+        if (!body.force) {
+            const existing = readLedger()[fp];
+            if (existing && existing.project_id && existing.status !== 'error') {
+                createdList.push({
+                    project_id: existing.project_id,
+                    title: existing.title || itemTitle,
+                    status: existing.status || 'completed',
+                    storage_backend: 'cloudflare',
+                    video_url: existing.video_url || '',
+                    serve_url: existing.serve_url || '',
+                    deduplicated: true
+                });
+                continue;
+            }
+        }
+
+        // Detectar duración real con ffprobe (soporta hasta 10 minutos = 600s)
+        let durSec = 16;
+        try {
+            const probeOut = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'json', filePath]).toString());
+            durSec = parseFloat(probeOut?.format?.duration || '16') || 16;
+        } catch (_) {}
+
+        if (durSec > 600) {
+            errorsList.push(`El vídeo "${fileName}" dura ${Math.round(durSec)}s y supera el máximo permitido de 10 minutos (600s).`);
+            continue;
+        }
+
+        const escenasPayload = [];
+        let serveUrl = '';
+
+        // 1. Subir el MP4 original intacto en 1 petición si pesa <= 28MB (preserva 100% aspecto 16:9 / 9:16 / 1:1 y FPS)
+        if (fileStat.size > 28 * 1024 * 1024) {
+            const tmpDir = path.join(os.tmpdir(), `fr_flow_chunks_${Date.now()}_${idx}`);
+            fs.mkdirSync(tmpDir, { recursive: true });
+            try {
+                const segPattern = path.join(tmpDir, 'chunk_%03d.mp4');
+                execFileSync('ffmpeg', [
+                    '-y', '-i', filePath,
+                    '-vf', 'scale=w=min(1280\\,iw):h=min(1280\\,ih):force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2',
+                    '-r', '30',
+                    '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '22', '-pix_fmt', 'yuv420p',
+                    '-c:a', 'aac', '-b:a', '128k',
+                    '-f', 'segment', '-segment_time', '12', '-reset_timestamps', '1',
+                    '-movflags', '+faststart',
+                    segPattern
+                ], { stdio: 'ignore', timeout: 300000 });
+
+                const chunkFiles = fs.readdirSync(tmpDir)
+                    .filter(f => f.endsWith('.mp4'))
+                    .sort()
+                    .map(f => path.join(tmpDir, f));
+
+                for (let c = 0; c < chunkFiles.length; c++) {
+                    const cBuf = fs.readFileSync(chunkFiles[c]);
+                    const upForm = new FormData();
+                    upForm.append('video', new Blob([cBuf], { type: 'video/mp4' }), path.basename(chunkFiles[c]));
+                    const upResp = await fetch(`${creds.serverUrl}/api/editor/upload_video`, {
+                        method: 'POST',
+                        headers: {
+                            'Authorization': `Bearer ${creds.apiKey}`,
+                            'X-Api-Key': creds.apiKey
+                        },
+                        body: upForm
+                    });
+                    if (upResp.status === 401 || upResp.status === 403) {
+                        return {
+                            ok: false,
+                            linked: false,
+                            httpStatus: upResp.status,
+                            error: `❌ La API Key de Facereels fue rechazada por el servidor (${upResp.status}). Verifica que tu API Key (fr_...) esté activa en tu cuenta de Facereels.`
+                        };
+                    }
+                    const upData = await upResp.json().catch(() => ({}));
+                    if (upResp.ok && upData.video_url) {
+                        const cUrl = upData.video_url.startsWith('http')
+                            ? upData.video_url
+                            : `${creds.serverUrl}${upData.video_url}`;
+                        if (!serveUrl) serveUrl = cUrl;
+                        escenasPayload.push({ media_url: cUrl, texto: '' });
+                    } else {
+                        errorsList.push(upData.error || upData.message || `Error en /api/editor/upload_video segmento ${c + 1} (HTTP ${upResp.status})`);
+                    }
+                }
+            } finally {
+                try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+            }
+        } else {
+            const fileBuf = fs.readFileSync(filePath);
+            const upForm = new FormData();
+            upForm.append('video', new Blob([fileBuf], { type: 'video/mp4' }), fileName);
+
+            const upResp = await fetch(`${creds.serverUrl}/api/editor/upload_video`, {
+                method: 'POST',
+                headers: {
+                    'Authorization': `Bearer ${creds.apiKey}`,
+                    'X-Api-Key': creds.apiKey
+                },
+                body: upForm
+            });
+
+            if (upResp.status === 401 || upResp.status === 403) {
+                return {
+                    ok: false,
+                    linked: false,
+                    httpStatus: upResp.status,
+                    error: `❌ La API Key de Facereels fue rechazada por el servidor (${upResp.status}). Verifica que tu API Key (fr_...) esté activa en tu cuenta de Facereels.`
+                };
+            }
+
+            const upData = await upResp.json().catch(() => ({}));
+            if (!upResp.ok || !upData.video_url) {
+                errorsList.push(upData.error || upData.message || `Error en /api/editor/upload_video (HTTP ${upResp.status})`);
+                continue;
+            }
+
+            serveUrl = upData.video_url.startsWith('http')
+                ? upData.video_url
+                : `${creds.serverUrl}${upData.video_url}`;
+            escenasPayload.push({ media_url: serveUrl, texto: '' });
+        }
+
+        if (escenasPayload.length === 0) {
+            errorsList.push('No se pudieron subir los segmentos a /api/editor/upload_video');
+            continue;
+        }
+
+        // 2. Registrar y persistir permanentemente en Cloudflare R2 + "Mis Proyectos" mediante /api/render/create
+        const renderPayload = {
+            nombre_proyecto: itemTitle,
+            modo: 'videos',
+            guion_audio: '',
+            voiceover_url: '',
+            socialMetadata: {
+                titulo: itemTitle,
+                descripcion: effectiveDescription,
+                canales_destino: []
+            },
+            config: {
+                bg_music_url: '',
+                volumen_musica: 0,
+                velocidad_musica: 1,
+                subtitulado: false,
+                voz_ia: 'es-MX-DaliaNeural',
+                fps: 30,
+                sub_word_group: 1,
+                sub_font_size_pct: 0.075,
+                sub_text_color: '#ffffff',
+                sub_stroke_color: '#000000',
+                sub_box_color: '#ff3cac',
+                sub_box_opacity: 0.6,
+                vert_pos: 80,
+                sub_sync_offset: 0,
+                sub_theme: 'none',
+                backend_url: creds.serverUrl
+            },
+            escenas: escenasPayload
+        };
+
+        const createResp = await fetch(`${creds.serverUrl}/api/render/create`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${creds.apiKey}`,
+                'X-Api-Key': creds.apiKey,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify(renderPayload)
+        });
+        const createData = await createResp.json().catch(() => ({}));
+        if (!createResp.ok || !createData.job_id) {
+            errorsList.push(createData.error || createData.message || `Error en /api/render/create (HTTP ${createResp.status})`);
+            continue;
+        }
+
+        const jobId = createData.job_id;
+        writeLedger(fp, {
+            project_id: jobId,
+            title: itemTitle,
+            status: 'processing',
+            video_url: serveUrl,
+            serve_url: serveUrl
+        });
+        let finalVideoUrl = serveUrl;
+        let finalStatus = 'processing';
+
+        // 3. Esperar a que termine la persistencia en Cloudflare R2 (máx. 42 intentos = ~126s)
+        const waitForR2 = body.wait !== false;
+        if (waitForR2) {
+            const maxPolls = 42;
+            for (let p = 0; p < maxPolls; p++) {
+                await new Promise(r => setTimeout(r, 3000));
+                try {
+                    const stResp = await fetch(`${creds.serverUrl}/api/status/${jobId}`, {
+                        headers: {
+                            'Authorization': `Bearer ${creds.apiKey}`,
+                            'X-Api-Key': creds.apiKey
+                        }
+                    });
+                    if (stResp.ok) {
+                        const stData = await stResp.json();
+                        if (stData.status === 'completed' && stData.video_url) {
+                            finalVideoUrl = stData.video_url.startsWith('http')
+                                ? stData.video_url
+                                : `${creds.serverUrl}${stData.video_url}`;
+                            finalStatus = 'completed';
+                            break;
+                        }
+                        if (stData.status === 'error' || stData.status === 'cancelled') {
+                            finalStatus = 'error';
+                            errorsList.push(stData.error || stData.message || `Error procesando vídeo en R2 (${jobId})`);
+                            break;
+                        }
+                    }
+                } catch (_) {}
+            }
+        }
+
+        writeLedger(fp, {
+            project_id: jobId,
+            title: itemTitle,
+            status: finalStatus,
+            video_url: finalVideoUrl,
+            serve_url: serveUrl
+        });
+
+        createdList.push({
+            project_id: jobId,
+            title: itemTitle,
+            status: finalStatus,
+            storage_backend: 'cloudflare',
+            video_url: finalVideoUrl,
+            fullVideoUrl: finalVideoUrl,
+            serve_url: serveUrl
+        });
+    }
+
+    if (createdList.length === 0) {
+        return {
+            ok: false,
+            linked: true,
+            error: errorsList.join(' | ') || 'No se pudo subir ningún vídeo a Cloudflare R2 en Facereels.'
+        };
+    }
+
+    // Sincronizar con la galería de "Mis Proyectos" de la extensión si está abierta
+    if (pickActiveClient() && createdList.length > 0) {
+        try {
+            await sendCommandToExtension('sync_uploaded_facereels_projects', {
+                created: createdList,
+                serverUrl: creds.serverUrl
+            }, 5000);
+        } catch (_) {}
+    }
+
+    return {
+        ok: true,
+        linked: true,
+        serverUrl: creds.serverUrl,
+        credentialSource: creds.source,
+        uploadedCount: createdList.length,
+        uploadedFiles: targetFiles,
+        created: createdList,
+        errors: errorsList,
+        message: `✅ ${createdList.length} vídeo(s) MP4 subido(s) y persistido(s) en Cloudflare R2 en "Mis Proyectos" de tu app de Facereels.`
     };
 }
 
@@ -864,14 +1461,24 @@ const server = http.createServer(async (req, res) => {
                                 }))
                                 : [],
                             hero_assets: [],
-                            escenas: [{
-                                numero: 1,
-                                prompt: body.prompt,
-                                animPrompt: `escena-1: ${body.prompt}`,
-                                aspectRatio: ratio,
-                                duration: dur,
-                                duracion_seg: parseInt(dur, 10) || 8
-                            }]
+                            escenas: [
+                                {
+                                    numero: 1,
+                                    prompt: body.prompt,
+                                    animPrompt: `escena-1: ${body.prompt}`,
+                                    aspectRatio: ratio,
+                                    duration: dur,
+                                    duracion_seg: parseInt(dur, 10) || 8
+                                },
+                                {
+                                    numero: 999,
+                                    prompt: '__MCP_SENTINEL_NO_AUTO_RENDER__',
+                                    animPrompt: '__MCP_SENTINEL_NO_AUTO_RENDER__',
+                                    aspectRatio: ratio,
+                                    duration: dur,
+                                    duracion_seg: parseInt(dur, 10) || 8
+                                }
+                            ]
                         };
                         await sendCommandToExtension('inject_storyboard', {
                             storyboard: miniSb,
@@ -930,7 +1537,109 @@ const server = http.createServer(async (req, res) => {
 
         if (req.method === 'POST' && (urlObj.pathname === '/generate-videos-batch' || urlObj.pathname === '/generate-video-batch')) {
             const body = await readJsonBody(req);
-            const result = await sendCommandToExtension('generate_videos_batch', body, 1800000);
+            let result;
+            try {
+                result = await sendCommandToExtension('generate_videos_batch', body, 1800000);
+            } catch (err) {
+                if (String(err?.message || '').includes('Comando MCP desconocido')) {
+                    const scenes = Array.isArray(body.scenes) ? body.scenes : [];
+                    const ratio = body.aspectRatio || '16:9';
+                    const dur = body.duration || '8s';
+                    const videoChain = Boolean(body.videoChain);
+                    const batchSb = {
+                        titulo_proyecto: 'Batch Standalone Flow',
+                        formato: ratio,
+                        personajes: [],
+                        hero_assets: [],
+                        escenas: [
+                            ...scenes.map((sc, idx) => ({
+                                numero: idx + 1,
+                                prompt: sc.prompt || '',
+                                animPrompt: `escena-${idx + 1}: ${sc.prompt || ''}`,
+                                aspectRatio: sc.aspectRatio || ratio,
+                                duration: sc.duration || dur,
+                                duracion_seg: parseInt(sc.duration || dur, 10) || 8
+                            })),
+                            {
+                                numero: 999,
+                                prompt: '__MCP_SENTINEL_NO_AUTO_RENDER__',
+                                animPrompt: '__MCP_SENTINEL_NO_AUTO_RENDER__',
+                                aspectRatio: ratio,
+                                duration: dur,
+                                duracion_seg: parseInt(dur, 10) || 8
+                            }
+                        ]
+                    };
+                    await sendCommandToExtension('inject_storyboard', {
+                        storyboard: batchSb,
+                        settings: {
+                            aspectRatio: ratio,
+                            videoGeneratorSource: body.engine || 'flow',
+                            directVideoChars: true,
+                            videoChain,
+                            sceneCount: scenes.length + 1,
+                            duration: parseInt(dur, 10) || 8
+                        }
+                    });
+                    // Restaurar los UUIDs de todos los ingredientes registrados en charImages y currentStoryboard después de inject_storyboard
+                    try {
+                        const regPath = path.join(__dirname, 'flow-lite-mcp', 'registry.json');
+                        const localRegPath = path.resolve(WORKSPACE_ROOT, 'flow-lite-mcp', 'registry.json');
+                        const targetReg = fs.existsSync(localRegPath) ? localRegPath : (fs.existsSync(regPath) ? regPath : null);
+                        if (targetReg) {
+                            const regData = JSON.parse(fs.readFileSync(targetReg, 'utf8'));
+                            const ings = regData.ingredients || {};
+                            for (const [tagKey, ingVal] of Object.entries(ings)) {
+                                if (ingVal && ingVal.uuid) {
+                                    await sendCommandToExtension('add_ingredient', {
+                                        tag: tagKey,
+                                        name: ingVal.name || tagKey.replace(/^@+/, ''),
+                                        type: ingVal.type || 'character',
+                                        description: ingVal.prompt || '',
+                                        image: ingVal.uuid,
+                                        generateInFlow: false
+                                    });
+                                }
+                            }
+                        }
+                    } catch (_) {}
+                    const videosOut = new Array(scenes.length);
+                    if (videoChain) {
+                        for (let i = 0; i < scenes.length; i++) {
+                            const r = await sendCommandToExtension('regenerate_scene_video', {
+                                sceneIndex: i,
+                                customAnimPrompt: `escena-${i + 1}: ${scenes[i].prompt}`
+                            }, 900000);
+                            videosOut[i] = { ...r, sceneIndex: i, sceneNumber: i + 1 };
+                        }
+                    } else {
+                        const tasks = scenes.map((sc, i) => (async () => {
+                            if (i > 0) await new Promise(resDelay => setTimeout(resDelay, i * 4000));
+                            const r = await sendCommandToExtension('regenerate_scene_video', {
+                                sceneIndex: i,
+                                customAnimPrompt: `escena-${i + 1}: ${sc.prompt}`
+                            }, 1200000);
+                            videosOut[i] = { ...r, sceneIndex: i, sceneNumber: i + 1 };
+                        })());
+                        await Promise.all(tasks);
+                    }
+                    try {
+                        const exported = await sendCommandToExtension('export_assets', {});
+                        for (let i = 0; i < videosOut.length; i++) {
+                            const vidMatch = (exported?.videos || []).find(v => Number(v.index) === i);
+                            if (vidMatch && videosOut[i]) {
+                                videosOut[i].base64Data = vidMatch.base64Data || videosOut[i].base64Data;
+                                videosOut[i].downloadedFilename = vidMatch.downloadedFilename || videosOut[i].downloadedFilename;
+                                videosOut[i].src = videosOut[i].src || vidMatch.src;
+                                videosOut[i].uuid = videosOut[i].uuid || vidMatch.uuid;
+                            }
+                        }
+                    } catch (_) {}
+                    result = { ok: true, count: videosOut.length, videoChain, videos: videosOut };
+                } else {
+                    throw err;
+                }
+            }
             const videos = Array.isArray(result?.videos) ? result.videos : [];
             const outputDir = body.outputDir ? path.resolve(WORKSPACE_ROOT, body.outputDir) : path.resolve(WORKSPACE_ROOT, 'workspace-assets', 'standalone');
             fs.mkdirSync(outputDir, { recursive: true });
@@ -962,7 +1671,67 @@ const server = http.createServer(async (req, res) => {
 
         if (req.method === 'POST' && urlObj.pathname === '/add-ingredient') {
             const body = await readJsonBody(req);
-            const result = await sendCommandToExtension('add_ingredient', body);
+            let result = await sendCommandToExtension('add_ingredient', body);
+            // Solo usar fallback si add_ingredient NO falló por políticas/error explícito y la extensión es antigua y no generó UUID
+            if (result?.ok !== false && !result?.uuid && (body.generateInFlow || (!body.image && body.description)) && body.description) {
+                const rawTag = String(body.tag || body.name || 'ingrediente').replace(/^@+/, '').trim();
+                const cleanTag = `@${rawTag}`;
+                const ratio = body.aspectRatio || (body.type === 'location' || body.type === 'prop' || body.type === 'object' ? '16:9' : '9:16');
+                const imgPrompt = `${cleanTag} — ${body.description}`;
+                let imgRes;
+                try {
+                    imgRes = await sendCommandToExtension('generate_image', {
+                        prompt: imgPrompt,
+                        engine: 'flow',
+                        aspectRatio: ratio,
+                        sceneIndex: 0
+                    });
+                } catch (errImg) {
+                    if (String(errImg?.message || '').includes('Comando MCP desconocido')) {
+                        const miniSb = {
+                            titulo_proyecto: 'Ingrediente Standalone Flow',
+                            formato: ratio,
+                            personajes: [],
+                            hero_assets: [],
+                            escenas: [
+                                { numero: 1, prompt: imgPrompt, aspectRatio: ratio },
+                                { numero: 999, prompt: '__MCP_SENTINEL_NO_AUTO_RENDER__', aspectRatio: ratio }
+                            ]
+                        };
+                        await sendCommandToExtension('inject_storyboard', {
+                            storyboard: miniSb,
+                            settings: { aspectRatio: ratio, imageGeneratorSource: 'flow', sceneCount: 2 }
+                        });
+                        imgRes = await sendCommandToExtension('regenerate_scene_image', {
+                            sceneIndex: 0,
+                            customPrompt: imgPrompt
+                        });
+                    } else {
+                        throw errImg;
+                    }
+                }
+                if (imgRes?.ok === false) {
+                    result = {
+                        ...result,
+                        ...imgRes,
+                        tag: cleanTag
+                    };
+                } else if (imgRes?.uuid || imgRes?.src) {
+                    const updatedIng = await sendCommandToExtension('add_ingredient', {
+                        ...body,
+                        uuid: imgRes.uuid || null,
+                        image: imgRes.uuid || imgRes.base64Data || imgRes.src || null,
+                        generateInFlow: false
+                    });
+                    result = {
+                        ...updatedIng,
+                        uuid: imgRes.uuid || updatedIng?.uuid || null,
+                        src: imgRes.src || updatedIng?.src || null,
+                        base64Data: imgRes.base64Data || updatedIng?.base64Data || null,
+                        hasImage: true
+                    };
+                }
+            }
             const savedInfo = await saveStandaloneMediaToDisk({
                 base64Data: result?.base64Data,
                 src: result?.src,
@@ -978,7 +1747,111 @@ const server = http.createServer(async (req, res) => {
                 }
             }
             res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: true, result }));
+            res.end(JSON.stringify({ ok: Boolean(result?.ok !== false), result }));
+            return;
+        }
+
+        if (req.method === 'POST' && urlObj.pathname === '/add-ingredients-batch') {
+            const body = await readJsonBody(req);
+            let result;
+            try {
+                result = await sendCommandToExtension('add_ingredients_batch', body, 1200000);
+            } catch (errBatch) {
+                if (String(errBatch?.message || '').includes('Comando MCP desconocido')) {
+                    const rawItems = Array.isArray(body.ingredients) ? body.ingredients : [];
+                    const tasks = rawItems.map((it) => sendCommandToExtension('add_ingredient', it, 900000));
+                    const itemsRes = await Promise.all(tasks);
+                    const failedIngredients = itemsRes.filter((r) => !r || r.ok === false);
+                    result = {
+                        ok: failedIngredients.length === 0,
+                        requiresAgentReformulation: failedIngredients.length > 0,
+                        total: rawItems.length,
+                        completedCount: itemsRes.filter((r) => r && r.ok !== false).length,
+                        failedCount: failedIngredients.length,
+                        ingredients: itemsRes,
+                        failedIngredients,
+                        timelineEvents: []
+                    };
+                } else {
+                    throw errBatch;
+                }
+            }
+            const items = Array.isArray(result?.ingredients) ? result.ingredients : [];
+            const outputDir = body.outputDir ? path.resolve(WORKSPACE_ROOT, body.outputDir) : path.resolve(WORKSPACE_ROOT, 'workspace-assets', 'standalone');
+            fs.mkdirSync(outputDir, { recursive: true });
+            for (let i = 0; i < items.length; i++) {
+                const it = items[i];
+                if (!it || typeof it !== 'object') continue;
+                const cleanName = String(it.tag || it.name || `personaje_${i + 1}`).replace(/^@+/, '').replace(/[^a-zA-Z0-9_-]/g, '');
+                const savedInfo = await saveStandaloneMediaToDisk({
+                    base64Data: it.base64Data,
+                    src: it.src,
+                    outputPath: body.ingredients?.[i]?.outputPath || path.join(outputDir, `${cleanName}.png`),
+                    defaultExt: 'png',
+                    prefix: `ingredient_${cleanName}`
+                });
+                delete it.base64Data;
+                if (savedInfo) {
+                    it.savedFilePath = savedInfo.savedFilePath;
+                    it.sizeBytes = savedInfo.sizeBytes;
+                }
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: Boolean(result?.ok !== false), result }));
+            return;
+        }
+
+        if (req.method === 'POST' && urlObj.pathname === '/generate-image-batch') {
+            const body = await readJsonBody(req);
+            let result;
+            try {
+                result = await sendCommandToExtension('generate_images_batch', body, 1200000);
+            } catch (errBatch) {
+                if (String(errBatch?.message || '').includes('Comando MCP desconocido')) {
+                    const rawImages = Array.isArray(body.images) ? body.images : [];
+                    const tasks = rawImages.map((im, idx) => sendCommandToExtension('generate_image', {
+                        engine: body.engine || 'flow',
+                        aspectRatio: body.aspectRatio || '16:9',
+                        sceneIndex: idx,
+                        ...(typeof im === 'string' ? { prompt: im } : im)
+                    }, 900000));
+                    const imgsRes = await Promise.all(tasks);
+                    const failedImages = imgsRes.filter((r) => !r || r.ok === false);
+                    result = {
+                        ok: failedImages.length === 0,
+                        requiresAgentReformulation: failedImages.length > 0,
+                        total: rawImages.length,
+                        completedCount: imgsRes.filter((r) => r && r.ok !== false).length,
+                        failedCount: failedImages.length,
+                        images: imgsRes,
+                        failedImages,
+                        timelineEvents: []
+                    };
+                } else {
+                    throw errBatch;
+                }
+            }
+            const imgs = Array.isArray(result?.images) ? result.images : [];
+            const outputDir = body.outputDir ? path.resolve(WORKSPACE_ROOT, body.outputDir) : path.resolve(WORKSPACE_ROOT, 'workspace-assets', 'standalone');
+            fs.mkdirSync(outputDir, { recursive: true });
+            for (let i = 0; i < imgs.length; i++) {
+                const im = imgs[i];
+                if (!im || typeof im !== 'object') continue;
+                const savedInfo = await saveStandaloneMediaToDisk({
+                    base64Data: im.base64Data,
+                    src: im.src,
+                    outputPath: body.images?.[i]?.outputPath || path.join(outputDir, `img_${String(i + 1).padStart(2, '0')}.png`),
+                    defaultExt: 'png',
+                    prefix: `img_${i + 1}`
+                });
+                delete im.base64Data;
+                if (savedInfo) {
+                    im.savedFilePath = savedInfo.savedFilePath;
+                    im.sizeBytes = savedInfo.sizeBytes;
+                }
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: Boolean(result?.ok !== false), result }));
             return;
         }
 
@@ -1081,6 +1954,27 @@ const server = http.createServer(async (req, res) => {
             return;
         }
 
+        if (req.method === 'POST' && urlObj.pathname === '/upload-to-facereels') {
+            const body = await readJsonBody(req);
+            const result = await uploadVideosToFacereelsProjects(body);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(result));
+            return;
+        }
+
+        if (req.method === 'GET' && urlObj.pathname === '/facereels-status') {
+            const creds = await resolveFacereelsCredentials();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                ok: true,
+                isLinked: creds.isLinked,
+                serverUrl: creds.serverUrl,
+                source: creds.source,
+                apiKeyPreview: creds.apiKey ? `${creds.apiKey.slice(0, 7)}...${creds.apiKey.slice(-4)}` : null
+            }));
+            return;
+        }
+
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'Ruta no encontrada' }));
     } catch (err) {
@@ -1090,6 +1984,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.on('upgrade', (req, socket) => {
+    socket.setTimeout(0);
+    socket.setKeepAlive(true, 10000);
     const key = req.headers['sec-websocket-key'];
     if (!key) {
         socket.destroy();
